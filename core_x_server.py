@@ -599,14 +599,17 @@ class CoreXServerProtocol(QuicConnectionProtocol):
         try:
             buffer_size = 16777216  # 16MB 读取缓冲区
             chunk_size = 1048576  # 1MB 发送块大小
+            initial_retry_timer = 3  # 初始重试计时器
             while True:
                 try:
                     data = await asyncio.wait_for(
-                        reader.read(buffer_size), timeout=60.0
+                        reader.read(buffer_size), timeout=30.0
                     )
                     if not data:
                         logger.info(f"流 {stream_id}: 目标服务器关闭连接 (EOF)")
                         break  # 目标连接已关闭
+                    else:
+                        initial_retry_timer = 3
 
                     offset = 0
                     while offset < len(data):
@@ -629,10 +632,15 @@ class CoreXServerProtocol(QuicConnectionProtocol):
 
                 except asyncio.TimeoutError:
                     logger.warning(f"从目标读取数据超时 (流 {stream_id})")
-                    if total_forwarded > 0:
-                        continue  # 如果已有数据传输，则超时可能是网络波动，继续等待
+                    if initial_retry_timer > 0:
+                        initial_retry_timer -= 1
+                        continue
                     else:
-                        break
+                        if total_forwarded >= 0:
+                            continue
+                        else:
+                            break
+
                 except Exception as read_error:
                     logger.error(f"从目标读取数据失败 (流 {stream_id}): {read_error}")
                     break
@@ -640,20 +648,7 @@ class CoreXServerProtocol(QuicConnectionProtocol):
             logger.info(
                 f"转发完成 (流 {stream_id})，总计 {total_forwarded / (1024*1024):.2f} MB"
             )
-            if stream_id in self.active_streams:
-                # 确保向客户端发送流结束标志
-                try:
-                    self._quic.send_stream_data(stream_id, b"", end_stream=True)
-                    self.transmit()
-                except:
-                    pass
-                # 清理资源
-                stream_info = self.active_streams.pop(stream_id, None)
-                if stream_info and stream_info.target_socket:
-                    try:
-                        stream_info.target_socket.close()
-                    except:
-                        pass
+            self._close_stream(stream_id)
 
     def _handle_stream_reset(self, event):
         """处理客户端发起的流重置事件，清理相关资源。"""
